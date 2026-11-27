@@ -43,7 +43,7 @@ EOF
 
 ## Push
 
-Stacked PRs use the official `gh stack` extension, not Graphite or base-linked PRs alone (`gh stack init` and `add` to build one). After changing a mid-stack branch, propagate it with `gh stack rebase` and `gh stack sync`.
+Stacked PRs use the official `gh stack` extension, not Graphite or base-linked PRs alone (`gh stack init` and `add` to build one). After changing a mid-stack branch, propagate it with `gh stack rebase` and `gh stack sync`. GitHub runs no `pull_request` CI at all on a PR that conflicts with its base (no merge commit to test), so after a lower layer moves, rebase the layers above it: that push starts their CI. Don't dispatch CI by hand instead; a dispatched run tests the branch without its base.
 
 If the branch belongs to a GitHub Stack (`gh stack view --json` includes it), run `gh stack submit --auto --open` instead of a plain push and PR creation; it pushes every layer, creates or updates the PRs, and syncs the Stack object. Then apply `update-pr` to each created or changed PR.
 
