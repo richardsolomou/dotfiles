@@ -64,7 +64,7 @@ Every PR starts as a draft, so CI that skips its heavy checks on drafts doesn't 
 
 ## Mark ready
 
-Mark the PR ready (`gh pr ready`) only when it is ready to merge: the work is complete, reviewed, its fixes pushed, and every check the repository's CI skips on drafts (its contributing guide names them) has passed when you ran it yourself. Run those heavy checks on the desktop with `desktop-run` when `ssh desktop true` succeeds, otherwise locally. Marking ready starts the full CI run, so wait for it before merging.
+Mark the PR ready (`gh pr ready`) once the work is complete, reviewed and its fixes pushed. Don't run test suites yourself: CI runs them, and marking ready starts its full run, so wait for that run and fix what it reports before merging.
 
 ## Merge (only when asked)
 
