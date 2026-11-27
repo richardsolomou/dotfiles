@@ -21,7 +21,7 @@ Read the full diff. Include untracked files only when they belong to the change;
 Before marking non-trivial work ready for review:
 
 - Trace the whole changed flow rather than each hunk: failure, retry, concurrency, limits, and trust boundaries. Fix a class of issue everywhere it occurs.
-- Apply `coding-standards` for the languages touched. Run `bin/fmt` if it exists, otherwise the language's formatter, and revert what it changes in files you didn't touch. Every commit compiles and passes its tests.
+- Apply `coding-standards` for the languages touched. Run `bin/fmt` if it exists, otherwise the language's formatter, and revert what it changes in files you didn't touch. CI checks that every commit compiles and passes its tests.
 - For a request to fix all audit findings, check each one against the final diff and name any that remain.
 
 ## Commit
@@ -64,7 +64,7 @@ Every PR starts as a draft, so CI that skips its heavy checks on drafts doesn't 
 
 ## Mark ready
 
-Mark the PR ready (`gh pr ready`) once the work is complete, reviewed and its fixes pushed. Don't run test suites yourself: CI runs them, and marking ready starts its full run, so wait for that run and fix what it reports before merging.
+Mark the PR ready (`gh pr ready`) once the work is complete, reviewed and its fixes pushed. Don't run test suites, full checks, lint, type or build checks yourself: CI runs them, and marking ready starts its full run, so wait for that run and fix what it reports before merging. Dev servers and looking at the running app locally are fine.
 
 ## Merge (only when asked)
 
