@@ -128,8 +128,107 @@ def test_discovery_distinguishes_containers_and_standalone_repos():
         standalone.mkdir()
         git(standalone, "init", "-q")
         (standalone / "nested").mkdir()
-        candidates = clean.discover(root, [])
+        candidates, _ = clean.discover(root, [])
         assert {c.path for c in candidates} == {path, standalone}
+
+
+def test_discovery_includes_registered_worktrees_outside_agent_roots():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        repo, _path, _candidate = fixture(root)
+        lane = root / "dev/lanes/lane"
+        lane.parent.mkdir(parents=True)
+        git(repo, "worktree", "add", "-qb", "lane", str(lane))
+        candidates, _ = clean.discover(root, [repo])
+        assert lane in {c.path for c in candidates}
+
+
+def macos_only(test):
+    # The dedupe step clones through APFS clonefile, which only macOS provides.
+    def run():
+        if sys.platform == "darwin":
+            test()
+
+    return run
+
+
+def dedupe_fixture(root):
+    repo, path, _candidate = fixture(root)
+    (repo / "big").write_bytes(os.urandom(clean.MIN_CLONE_BYTES))
+    git(repo, "add", "big")
+    git(repo, "commit", "-qm", "big")
+    git(
+        path,
+        "merge",
+        "-q",
+        "--ff-only",
+        "master" if b"master" in git(repo, "branch") else "main",
+    )
+    return repo, path
+
+
+@macos_only
+def test_dedupe_shares_identical_tracked_files_and_keeps_status_clean():
+    with tempfile.TemporaryDirectory() as temp:
+        repo, path = dedupe_fixture(Path(temp).resolve())
+        before = (path / "big").read_bytes()
+        state = {}
+        result = clean.dedupe(repo, state, True, 2)
+        assert (
+            result["files"],
+            (path / "big").read_bytes(),
+            git(path, "status", "--porcelain"),
+        ) == (1, before, b"")
+
+
+@macos_only
+def test_dedupe_skips_files_already_cloned():
+    with tempfile.TemporaryDirectory() as temp:
+        repo, _path = dedupe_fixture(Path(temp).resolve())
+        state = {}
+        clean.dedupe(repo, state, True, 2)
+        assert clean.dedupe(repo, state, True, 2)["files"] == 0
+
+
+@macos_only
+def test_dedupe_does_not_rehash_unchanged_unique_files():
+    with tempfile.TemporaryDirectory() as temp:
+        repo, path = dedupe_fixture(Path(temp).resolve())
+        (path / "big").write_bytes(os.urandom(clean.MIN_CLONE_BYTES))
+        state = {}
+        clean.dedupe(repo, state, True, 2)
+        hashed = []
+        original = clean.digest
+        clean.digest = lambda file: hashed.append(file) or original(file)
+        try:
+            clean.dedupe(repo, state, True, 2)
+        finally:
+            clean.digest = original
+        assert hashed == []
+
+
+@macos_only
+def test_dedupe_leaves_differing_copies_alone():
+    with tempfile.TemporaryDirectory() as temp:
+        repo, path = dedupe_fixture(Path(temp).resolve())
+        changed = os.urandom(clean.MIN_CLONE_BYTES)
+        (path / "big").write_bytes(changed)
+        clean.dedupe(repo, {}, True, 2)
+        assert (path / "big").read_bytes() == changed
+
+
+@macos_only
+def test_dedupe_prefers_lfs_object_as_source():
+    import hashlib
+
+    with tempfile.TemporaryDirectory() as temp:
+        repo, _path = dedupe_fixture(Path(temp).resolve())
+        content = (repo / "big").read_bytes()
+        oid = hashlib.sha256(content).hexdigest()
+        store = repo / ".git/lfs/objects" / oid[:2] / oid[2:4]
+        store.mkdir(parents=True)
+        (store / oid).write_bytes(content)
+        assert clean.dedupe(repo, {}, True, 2)["files"] == 2
 
 
 def test_recovery_opt_in_does_not_follow_symlinks():
@@ -325,6 +424,26 @@ def test_expired_standalone_repo_retained():
         candidate = clean.Candidate(path, None, path.parent, False)
         row = clean.process(candidate, Fake(), True)
         assert row["outcome"] == "kept", row
+
+
+def test_expired_scratch_repository_removed():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        path = root / ".t3/scratch/2026-01-01-task"
+        path.mkdir(parents=True)
+        git(path, "init", "-q")
+        candidate = clean.Candidate(path, None, path.parent, False, True)
+        row = clean.process(candidate, Fake(), True)
+        assert (row["outcome"], path.exists()) == ("removed", False), row
+
+
+def test_discovery_includes_scratch_workspaces():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        path = root / ".t3/scratch/2026-01-01-task"
+        path.mkdir(parents=True)
+        candidates, _ = clean.discover(root, [])
+        assert [c.scratch for c in candidates if c.path == path] == [True]
 
 
 def test_expired_locked_worktree_retained():

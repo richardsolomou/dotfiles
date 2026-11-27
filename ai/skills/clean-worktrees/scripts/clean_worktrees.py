@@ -1,6 +1,9 @@
 """Bounded, read-only-by-default cleanup of local agent worktrees. Python 3.12+."""
 
 import argparse
+import ctypes
+import fcntl
+import hashlib
 import json
 import os
 import plistlib
@@ -74,6 +77,7 @@ class Candidate:
     primary: Path | None
     scope: Path
     locked: bool
+    scratch: bool = False
 
 
 def metadata(path):
@@ -115,7 +119,7 @@ def discover(home, repos):
             known.add(metadata(path)[0])
         except (OSError, RuntimeError):
             pass
-    # Git registration also finds Claude worktrees outside the usual dev depth.
+    # Git registration finds linked worktrees wherever agents created them.
     registered = {}
     for repo in sorted(known):
         raw = git(repo, "worktree", "list", "--porcelain", "-z")
@@ -126,11 +130,8 @@ def discover(home, repos):
                 continue
             path = Path(names[0])
             registered[path] = (repo, any(f.startswith(b"locked") for f in fields))
-            for parent in path.parents:
-                if parent.name == "worktrees" and parent.parent.name == ".claude":
-                    if path.exists():
-                        paths[path] = parent
-                    break
+            if path != repo and path.is_relative_to(home) and path.exists():
+                paths.setdefault(path, path.parent)
         scope = repo / ".claude/worktrees"
         paths.update((p, scope) for p in children(scope))
     result = []
@@ -139,7 +140,10 @@ def discover(home, repos):
         if repos and primary not in repos:
             continue
         result.append(Candidate(path, primary, scope, locked))
-    return result
+    if not repos:
+        scratch = home / ".t3/scratch"
+        result += [Candidate(p, None, scratch, False, True) for p in children(scratch)]
+    return result, sorted(known)
 
 
 def timestamp(value):
@@ -417,7 +421,8 @@ def process(candidate, activity, apply):
             raise Keep("interrupted before inspection")
         if not safe(path, candidate.scope):
             raise Keep("not inside a worktree root")
-        if (path / ".git").is_dir():
+        # A thread's scratch workspace may itself be a repository; it is still disposable.
+        if (path / ".git").is_dir() and not candidate.scratch:
             raise Keep("standalone repository")
         try:
             primary, locked = metadata(path)
@@ -464,6 +469,174 @@ def process(candidate, activity, apply):
     return row
 
 
+MIN_CLONE_BYTES = 64 * 1024
+LIBC = ctypes.CDLL(None, use_errno=True)
+
+
+def clonefile(source, target):
+    if LIBC.clonefile(os.fsencode(source), os.fsencode(target), 0):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), str(target))
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    with open(path, "rb") as stream:
+        while chunk := stream.read(1 << 22):
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def worktrees_of(repo):
+    raw = git(repo, "worktree", "list", "--porcelain", "-z")
+    return [
+        Path(os.fsdecode(f[9:]))
+        for f in raw.split(b"\0")
+        if f.startswith(b"worktree ") and Path(os.fsdecode(f[9:])).is_dir()
+    ]
+
+
+def tracked_files(worktree):
+    for entry in git(worktree, "ls-files", "-z", "-s").split(b"\0"):
+        meta, _, name = entry.partition(b"\t")
+        mode, _, stage = meta.decode().partition(" ")
+        if mode in ("100644", "100755") and stage.endswith(" 0"):
+            yield worktree / os.fsdecode(name)
+
+
+def lfs_objects(repo):
+    root = repo / ".git/lfs/objects"
+    if root.is_dir():
+        for directory, _, names in os.walk(root):
+            yield from (Path(directory, n) for n in names if len(n) == 64)
+
+
+def dedupe(repo, state, apply, workers):
+    """Make identical tracked and LFS files across a repo's worktrees share APFS blocks.
+
+    Each file is verified by content hash; state records every hashed file so later runs
+    hash only new or changed ones. Memory stays proportional to candidate files.
+    """
+    groups, pending, skipped = {}, [], []
+
+    def consider(path, store):
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink > 1
+            or info.st_size < MIN_CLONE_BYTES
+        ):
+            return
+        signature = (info.st_ino, info.st_mtime_ns, info.st_size)
+        known = state.get(path)
+        if known and tuple(known[:3]) == signature:
+            groups.setdefault(known[3], []).append((path, signature, known[4], store))
+        else:
+            pending.append((path, signature, store))
+
+    for path in lfs_objects(repo):
+        consider(str(path), True)
+    for worktree in worktrees_of(repo):
+        try:
+            for path in tracked_files(worktree):
+                consider(str(path), False)
+        except (OSError, RuntimeError) as error:
+            skipped.append(f"{worktree}: {error}")
+
+    def hashed(item):
+        try:
+            return item, digest(item[0])
+        except OSError:
+            return item, None
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for start in range(0, len(pending), 256):
+            for (path, signature, store), content in pool.map(
+                hashed, pending[start : start + 256]
+            ):
+                if content:
+                    state[path] = [*signature, content, False]
+                    groups.setdefault(content, []).append(
+                        (path, signature, False, store)
+                    )
+    pending.clear()
+    shared = cloned = 0
+    for content, members in groups.items():
+        if len(members) < 2 or STOP.is_set():
+            continue
+        members.sort(key=lambda m: (not m[3], not m[2]))
+        source, source_signature = members[0][:2]
+        state[source] = [*source_signature, content, True]
+        for path, signature, done, _ in members[1:]:
+            if done:
+                continue
+            if apply:
+                replaced = replace_with_clone(source, path, signature)
+                if not replaced:
+                    continue
+                state[path] = [*replaced, content, True]
+            shared += signature[2]
+            cloned += 1
+    return {
+        "repo": str(repo),
+        "files": cloned,
+        "sharedBytes": shared,
+        "skipped": skipped,
+    }
+
+
+def replace_with_clone(source, target, signature):
+    """Swap `target` for a clone of `source` unless it changed since it was hashed."""
+    temporary = (
+        f"{os.path.dirname(target)}/.{os.path.basename(target)}.clone-{os.getpid()}"
+    )
+    try:
+        info = os.lstat(target)
+        if (info.st_ino, info.st_mtime_ns, info.st_size) != signature:
+            return None
+        clonefile(source, temporary)
+        os.chmod(temporary, stat.S_IMODE(info.st_mode))
+        os.utime(temporary, ns=(info.st_atime_ns, info.st_mtime_ns))
+        info = os.lstat(target)
+        if (info.st_ino, info.st_mtime_ns, info.st_size) != signature:
+            os.unlink(temporary)
+            return None
+        os.replace(temporary, target)
+        info = os.lstat(target)
+        return info.st_ino, info.st_mtime_ns, info.st_size
+    except OSError:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+        return None
+
+
+def dedupe_all(home, repos, apply, workers):
+    path = home / ".cache/clean-worktrees/clones.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "w") as lock:
+        # Hooks and the nightly run may overlap; one dedupe at a time keeps state consistent.
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            state = json.loads(path.read_text())
+        except (OSError, ValueError):
+            state = {}
+        results = []
+        for repo in repos:
+            try:
+                results.append(dedupe(repo, state, apply, workers))
+            except (OSError, RuntimeError) as error:
+                results.append({"repo": str(repo), "error": str(error)})
+        if apply:
+            state = {k: v for k, v in state.items() if os.path.lexists(k)}
+            temporary = path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(state))
+            temporary.replace(path)
+    return results
+
+
 def recover(path, protected, apply, min_age):
     row = {"path": str(path), "outcome": "kept"}
     if STOP.is_set():
@@ -503,7 +676,10 @@ def main():
         "--apply", action="store_true", help="perform cleanup; default is read-only"
     )
     parser.add_argument(
-        "--only", choices=("worktrees", "recovery", "all"), default="worktrees"
+        "--only",
+        choices=("worktrees", "recovery", "dedupe", "all"),
+        default="worktrees",
+        help="worktrees removes expired worktrees and then dedupes; dedupe only clones",
     )
     parser.add_argument(
         "--repo",
@@ -540,11 +716,14 @@ def main():
     home = Path.home().resolve()
     repos = [p.expanduser().resolve(strict=True) for p in args.repo]
     activity = Activity(home, args.settled_days * 86400, args.idle_days * 86400)
-    # Fail before scheduling mutations if any required activity source is unavailable.
-    t3_paths(home)
-    activity.paths, activity.references = process_paths(home)
-    activity.checked = time.monotonic()
-    candidates = discover(home, repos) if args.only != "recovery" else []
+    if args.only != "dedupe":
+        # Fail before scheduling mutations if any required activity source is unavailable.
+        t3_paths(home)
+        activity.paths, activity.references = process_paths(home)
+        activity.checked = time.monotonic()
+    candidates, known = discover(home, repos) if args.only != "recovery" else ([], [])
+    if args.only == "dedupe":
+        candidates = []
     backups = children(home / ".t3/recovery") if args.only != "worktrees" else []
     directory = Path(tempfile.mkdtemp(prefix="clean-worktrees-"))
     report = directory / "report.json"
@@ -586,6 +765,19 @@ def main():
             data["results"].append(row)
             save()
             print(row["outcome"], row["path"], row.get("reason", ""), flush=True)
+    if args.only != "recovery" and not STOP.is_set():
+        data["dedupe"] = dedupe_all(home, repos or known, args.apply, args.workers)
+        save()
+        verb = "cloned" if args.apply else "would-clone"
+        for row in data["dedupe"]:
+            if "error" in row:
+                print("error", row["repo"], row["error"], flush=True)
+                continue
+            print(
+                f"{verb} {row['files']} files, {row['sharedBytes'] / 2**30:.2f} GiB,",
+                f"{len(row['skipped'])} worktrees skipped, {row['repo']}",
+                flush=True,
+            )
     after = os.statvfs(home)
     data.update(
         freeBytesAfter=after.f_bavail * after.f_frsize,
@@ -600,7 +792,10 @@ def main():
             {key: value for key, value in data.items() if key != "results"}, indent=2
         )
     )
-    return 1 if STOP.is_set() or data["counts"].get("error") else 0
+    failed = data["counts"].get("error") or any(
+        "error" in row for row in data.get("dedupe", [])
+    )
+    return 1 if STOP.is_set() or failed else 0
 
 
 if __name__ == "__main__":
