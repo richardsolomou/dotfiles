@@ -370,7 +370,9 @@ def modified_since(path, cutoff):
         names[:] = [
             n
             for n in names
-            if n != ".git" and n not in DEPENDENCIES and relative / n != Path(".flox/cache")
+            if n != ".git"
+            and n not in DEPENDENCIES
+            and relative / n != Path(".flox/cache")
         ]
         for name in (*names, *files):
             try:
@@ -530,9 +532,10 @@ def main():
         help="retain recent recovery backups",
     )
     args = parser.parse_args()
-    if not 1 <= args.workers <= 16 or min(
-        args.min_age_hours, args.settled_days, args.idle_days
-    ) < 0:
+    if (
+        not 1 <= args.workers <= 16
+        or min(args.min_age_hours, args.settled_days, args.idle_days) < 0
+    ):
         parser.error("workers must be 1–16 and ages nonnegative")
     home = Path.home().resolve()
     repos = [p.expanduser().resolve(strict=True) for p in args.repo]
