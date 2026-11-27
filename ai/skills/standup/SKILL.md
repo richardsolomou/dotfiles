@@ -17,6 +17,7 @@ Load `activity-harvest` for activity windows, source queries, and archive mechan
 Write retrospective bullets about outcomes since the previous standup. Describe in-flight work as "started" or "continuing". Do not add future plans.
 
 - Write one work stream per bullet, using one or two short sentences.
+- Group related bullets under a short parent bullet with nested sub-bullets (support cover, a batch of shipped fixes, a review sweep). Leave standalone streams flat and nest one level only.
 - Lead with what changed or what was learned, not PR titles or counts.
 - Include reviews, incidents, debugging, support, design, and meetings when they mattered.
 - Use lowercase, plain language, and no links.
