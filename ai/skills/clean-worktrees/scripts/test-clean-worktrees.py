@@ -1,4 +1,6 @@
 import importlib.util
+import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -36,14 +38,46 @@ def fixture(root):
     return repo, path, clean.Candidate(path, repo, path.parent, False)
 
 
-def run_case(change, expected, apply=True, protected=lambda path: None):
+class Fake:
+    def __init__(self, reason=None, young=None):
+        self.reason = reason
+        self.young = young
+
+    def __call__(self, path):
+        return self.reason(path) if callable(self.reason) else self.reason
+
+    def expired(self, path):
+        return self.young
+
+
+def run_case(change, expected, apply=True, protected=None):
+    protected = protected or Fake()
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
         repo, path, candidate = fixture(root)
         change(repo, path)
-        row = clean.process(candidate, protected, apply, ())
+        row = clean.process(candidate, protected, apply)
         assert row["outcome"] == expected, row
         return row
+
+
+def test_young_worktree_untouched():
+    with tempfile.TemporaryDirectory() as temp:
+        _repo, path, candidate = fixture(Path(temp).resolve())
+        row = clean.process(candidate, Fake(young="too recent"), True)
+        assert (row["outcome"], path.exists()) == ("kept", True), row
+
+
+def test_expired_dirty_worktree_removed_and_branch_retained():
+    with tempfile.TemporaryDirectory() as temp:
+        repo, path, candidate = fixture(Path(temp).resolve())
+        head = git(path, "rev-parse", "HEAD")
+        (path / "source").write_text("unique")
+        (path / ".env").write_text("private")
+        row = clean.process(candidate, Fake(), True)
+        assert (row["outcome"], row["discardedChanges"]) == ("removed", True), row
+        assert git(repo, "rev-parse", "test") == head
+        assert b"test" not in git(repo, "worktree", "list")
 
 
 def test_dry_run_preserves_worktree():
@@ -54,43 +88,13 @@ def test_clean_worktree_removed_and_branch_retained():
     with tempfile.TemporaryDirectory() as temp:
         repo, path, candidate = fixture(Path(temp).resolve())
         head = git(path, "rev-parse", "HEAD")
-        clean.process(candidate, lambda path: None, True, ())
+        clean.process(candidate, Fake(), True)
         assert not path.exists()
         assert git(repo, "rev-parse", "test") == head
 
 
-def test_dirty_source_retained():
-    run_case(lambda repo, path: (path / "source").write_text("unique"), "kept")
-
-
-def test_untracked_source_retained():
-    run_case(lambda repo, path: (path / "new").write_text("unique"), "kept")
-
-
-def test_unique_ignored_file_retained():
-    run_case(lambda repo, path: (path / ".env").write_text("private"), "kept")
-
-
-def test_clean_worktree_with_ignored_dependencies_removed():
-    def change(repo, path):
-        cache = path / "node_modules/package"
-        cache.mkdir(parents=True)
-        (cache / "file").write_text("generated")
-
-    run_case(change, "removed")
-
-
-def test_broken_metadata_retained():
-    with tempfile.TemporaryDirectory() as temp:
-        _repo, path, candidate = fixture(Path(temp).resolve())
-        (path / ".git").write_text("gitdir: /nonexistent/worktree\n")
-        row = clean.process(candidate, lambda path: None, True, ())
-        assert row["outcome"] == "kept", row
-        assert (path / "source").exists()
-
-
 def test_active_worktree_retained():
-    run_case(lambda repo, path: None, "kept", protected=lambda path: "active process")
+    run_case(lambda repo, path: None, "kept", protected=Fake("active process"))
 
 
 def test_activity_rechecked_before_mutation():
@@ -100,66 +104,18 @@ def test_activity_rechecked_before_mutation():
         calls.append(path)
         return "newly active" if len(calls) > 1 else None
 
-    run_case(lambda repo, path: None, "kept", protected=protected)
+    run_case(lambda repo, path: None, "kept", protected=Fake(protected))
 
 
 def test_locked_worktree_retained():
     run_case(lambda repo, path: git(repo, "worktree", "lock", str(path)), "kept")
 
 
-def test_detached_unreferenced_commit_retained():
-    def change(repo, path):
-        git(path, "checkout", "--detach", "-q")
-        (path / "source").write_text("unreferenced commit")
-        git(path, "commit", "-qam", "unique")
-
-    run_case(change, "kept")
-
-
-def test_ignored_readonly_cache_trimmed_but_dirty_source_retained():
-    def change(repo, path):
-        (path / "source").write_text("unique")
-        cache = path / "node_modules/package"
-        cache.mkdir(parents=True)
-        (cache / "file").write_text("generated")
-        cache.chmod(0o500)
-
-    with tempfile.TemporaryDirectory() as temp:
-        repo, path, candidate = fixture(Path(temp).resolve())
-        change(repo, path)
-        row = clean.process(candidate, lambda path: None, True, ())
-        assert row["outcome"] == "trimmed", row
-        assert (path / "source").read_text() == "unique"
-        assert not (path / "node_modules").exists()
-
-
-def test_tracked_cache_not_trimmed():
-    def change(repo, path):
-        cache = path / "node_modules"
-        cache.mkdir()
-        (cache / "file").write_text("source")
-        git(path, "add", "-f", "node_modules/file")
-
-    run_case(change, "kept")
-
-
-def test_symlink_cache_target_untouched():
-    with tempfile.TemporaryDirectory() as temp:
-        repo, path, candidate = fixture(Path(temp).resolve())
-        outside = repo / "data"
-        outside.mkdir()
-        (outside / "unique").write_text("keep")
-        (path / "node_modules").symlink_to(outside, target_is_directory=True)
-        row = clean.process(candidate, lambda path: None, True, ())
-        assert row["outcome"] == "kept", row
-        assert (outside / "unique").read_text() == "keep"
-
-
 def test_primary_repo_retained():
     with tempfile.TemporaryDirectory() as temp:
         repo, _path, candidate = fixture(Path(temp).resolve())
         candidate = clean.Candidate(repo, repo, repo.parent, False)
-        row = clean.process(candidate, lambda path: None, True, ())
+        row = clean.process(candidate, Fake(), True)
         assert row["outcome"] == "kept", row
         assert (repo / "source").exists()
 
@@ -212,7 +168,7 @@ def state_fixture(root):
     connection = sqlite3.connect(db)
     connection.executescript("""
         CREATE TABLE orchestration_v2_projection_threads(thread_id,payload_json);
-        CREATE TABLE projection_threads(thread_id,worktree_path,archived_at,deleted_at,settled_override,pinned_at,snoozed_until);
+        CREATE TABLE projection_threads(thread_id,worktree_path,archived_at,deleted_at,settled_override,pinned_at,snoozed_until,settled_at,updated_at);
         CREATE TABLE orchestration_v2_projection_runs(thread_id,status);
         CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id,status);
         CREATE TABLE projection_projects(workspace_root,deleted_at);
@@ -223,12 +179,10 @@ def state_fixture(root):
 
 
 def test_t3_shared_path_protected_if_any_thread_is_open():
-    import json
-
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
         with state_fixture(root) as connection:
-            for name, archived in (("done", "yesterday"), ("open", None)):
+            for name, archived in (("done", "2026-01-01T00:00:00Z"), ("open", None)):
                 # Historical payloads omit pinnedAt when no pin is set.
                 payload = {
                     "id": name,
@@ -246,17 +200,142 @@ def test_t3_shared_path_protected_if_any_thread_is_open():
         assert "/shared" in protected
 
 
-def test_enabled_schedule_stops_automation():
+def insert_thread(connection, name, path, root=None, **fields):
+    payload = {
+        "id": name,
+        "worktreePath": path,
+        "archivedAt": None,
+        "deletedAt": None,
+        "settledOverride": None,
+        "snoozedUntil": None,
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        **fields,
+    }
+    if root:
+        payload["lineage"] = {"rootThreadId": root}
+    connection.execute(
+        "INSERT INTO orchestration_v2_projection_threads VALUES (?,?)",
+        (name, json.dumps(payload)),
+    )
+
+
+def test_enabled_schedule_does_not_stop_automation():
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp).resolve()
         with state_fixture(root) as connection:
             connection.execute("INSERT INTO scheduled_tasks VALUES (1)")
-        try:
-            clean.t3_paths(root)
-        except RuntimeError as error:
-            assert "schedules" in str(error)
-            return
-        raise AssertionError("enabled schedules need manual inspection")
+        assert clean.t3_paths(root) == (set(), {})
+
+
+def test_unsettled_subagent_of_settled_root_released():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        with state_fixture(root) as connection:
+            insert_thread(connection, "root", "/a", settledOverride="settled")
+            insert_thread(connection, "child", "/b", root="root")
+        protected, _ = clean.t3_paths(root)
+        assert "/b" not in protected
+
+
+def test_subagent_of_open_root_protected():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        with state_fixture(root) as connection:
+            insert_thread(connection, "root", "/a")
+            insert_thread(connection, "child", "/b", root="root")
+        protected, _ = clean.t3_paths(root)
+        assert "/b" in protected
+
+
+def test_release_time_is_latest_thread_activity():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        with state_fixture(root) as connection:
+            insert_thread(
+                connection,
+                "root",
+                "/a",
+                settledOverride="settled",
+                settledAt="2026-01-05T00:00:00Z",
+            )
+        _, released = clean.t3_paths(root)
+        assert released["/a"] == clean.timestamp("2026-01-05T00:00:00Z")
+
+
+def activity_with(root, threads):
+    activity = clean.Activity(root, 3 * 86400, 7 * 86400)
+    activity.threads = threads
+    return activity
+
+
+def test_recently_closed_thread_keeps_worktree():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        activity = activity_with(root, {str(root / "w"): time.time() - 86400})
+        assert activity.expired(root / "w")
+
+
+def test_long_closed_thread_expires_worktree():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        activity = activity_with(root, {str(root / "w"): time.time() - 4 * 86400})
+        assert activity.expired(root / "w") is None
+
+
+def old_tree(root):
+    (root / "node_modules").mkdir(parents=True)
+    (root / "source").write_text("x")
+    past = time.time() - 30 * 86400
+    for item in (root / "source", root / "node_modules", root):
+        os.utime(item, (past, past))
+
+
+def test_threadless_recent_source_keeps_worktree():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        old_tree(root)
+        (root / "source").touch()
+        assert activity_with(root, {}).expired(root)
+
+
+def test_threadless_dependency_change_does_not_keep_worktree():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        old_tree(root)
+        (root / "node_modules/new").write_text("generated")
+        assert activity_with(root, {}).expired(root) is None
+
+
+def test_expired_orphaned_worktree_removed():
+    with tempfile.TemporaryDirectory() as temp:
+        _repo, path, candidate = fixture(Path(temp).resolve())
+        (path / ".git").write_text("gitdir: /nonexistent/worktree\n")
+        candidate = clean.Candidate(path, None, path.parent, False)
+        row = clean.process(candidate, Fake(), True)
+        assert row["outcome"] == "removed", row
+        assert not path.exists()
+
+
+def test_expired_standalone_repo_retained():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        path = root / ".t3/worktrees/standalone"
+        path.mkdir(parents=True)
+        git(path, "init", "-q")
+        candidate = clean.Candidate(path, None, path.parent, False)
+        row = clean.process(candidate, Fake(), True)
+        assert row["outcome"] == "kept", row
+
+
+def test_expired_locked_worktree_retained():
+    def change(repo, path):
+        git(repo, "worktree", "lock", str(path))
+
+    run_case(change, "kept", protected=Fake())
+
+
+def test_expired_active_worktree_retained():
+    run_case(lambda repo, path: None, "kept", protected=Fake("busy"))
 
 
 def test_process_service_and_project_paths_protected():
@@ -264,7 +343,7 @@ def test_process_service_and_project_paths_protected():
         root = Path(temp).resolve()
         workspace = root / "workspace"
         workspace.mkdir()
-        activity = clean.Activity(root, 0)
+        activity = clean.Activity(root, 0, 0)
         activity.checked = time.monotonic()
         for paths, references in (
             ({str(workspace / "file")}, ""),
@@ -272,6 +351,28 @@ def test_process_service_and_project_paths_protected():
         ):
             activity.paths, activity.references = paths, references
             assert activity(workspace)
+
+
+def test_own_child_processes_do_not_protect_paths():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        child = subprocess.Popen(["sleep", "30"], cwd=root)
+        try:
+            paths, _ = clean.process_paths(root)
+        finally:
+            child.kill()
+        assert str(root) not in paths
+
+
+def test_own_child_command_lines_do_not_protect_paths():
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp).resolve()
+        child = subprocess.Popen(["sh", "-c", "sleep 30; :", str(root)])
+        try:
+            _, references = clean.process_paths(root)
+        finally:
+            child.kill()
+        assert str(root) not in references
 
 
 def test_cancelled_run_does_not_start_mutation():

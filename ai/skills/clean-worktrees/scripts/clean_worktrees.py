@@ -16,9 +16,10 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 
-GENERATED = {
+DEPENDENCIES = {
     "node_modules",
     ".venv",
     "__pycache__",
@@ -34,7 +35,6 @@ GENERATED = {
     ".vite",
     ".tanstack",
 }
-ROOT_CACHES = GENERATED | {".flox/cache"}
 SCANNERS = {
     "StorageManagementService",
     "mds",
@@ -142,10 +142,15 @@ def discover(home, repos):
     return result
 
 
+def timestamp(value):
+    return datetime.fromisoformat(value).timestamp() if value else 0.0
+
+
 def t3_paths(home):
+    """Return paths T3 still uses and, per referenced path, its latest thread activity."""
     db = home / ".t3/userdata/statev2.sqlite"
     if not (home / ".t3").exists():
-        return set(), set()
+        return set(), {}
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
         connection.execute("BEGIN")
         threads = {
@@ -156,7 +161,7 @@ def t3_paths(home):
         }
         for row in connection.execute(
             "SELECT thread_id,worktree_path,archived_at,deleted_at,settled_override,"
-            "pinned_at,snoozed_until FROM projection_threads"
+            "pinned_at,snoozed_until,settled_at,updated_at FROM projection_threads"
         ):
             threads.setdefault(
                 row[0],
@@ -170,6 +175,8 @@ def t3_paths(home):
                             "settledOverride",
                             "pinnedAt",
                             "snoozedUntil",
+                            "settledAt",
+                            "updatedAt",
                         ),
                         row,
                     )
@@ -202,13 +209,7 @@ def t3_paths(home):
                 "WHERE worktree_path IS NOT NULL AND status NOT IN ('completed','failed','cancelled')"
             )
         )
-        if connection.execute(
-            "SELECT 1 FROM scheduled_tasks WHERE enabled=1 LIMIT 1"
-        ).fetchone():
-            raise RuntimeError(
-                "enabled T3 schedules need inspection before automated cleanup"
-            )
-    referenced = set()
+    referenced = {}
     for thread_id, thread in threads.items():
         required = {
             "id",
@@ -227,14 +228,23 @@ def t3_paths(home):
         path = thread.get("worktreePath")
         if not path:
             continue
-        referenced.add(path)
+        # Subagent and delegated threads are never settled themselves; their root decides.
+        root = threads.get((thread.get("lineage") or {}).get("rootThreadId"), thread)
+        referenced[path] = max(
+            referenced.get(path, 0.0),
+            *(
+                timestamp(item.get(key))
+                for item in (thread, root)
+                for key in ("updatedAt", "settledAt", "archivedAt", "deletedAt")
+            ),
+        )
         if thread_id in busy or (
-            not thread.get("deletedAt")
-            and not thread.get("archivedAt")
+            not root.get("deletedAt")
+            and not root.get("archivedAt")
             and (
-                thread.get("pinnedAt")
-                or thread.get("snoozedUntil")
-                or thread.get("settledOverride") != "settled"
+                root.get("pinnedAt")
+                or root.get("snoozedUntil")
+                or root.get("settledOverride") != "settled"
             )
         ):
             protected.add(path)
@@ -255,12 +265,18 @@ def strings(value):
 def process_paths(home):
     paths = set()
     command = ""
+    own = False
     for line in (
-        run(["lsof", "-nP", "-Fpcn"], timeout=60).decode(errors="replace").splitlines()
+        run(["lsof", "-nP", "-FpRcn"], timeout=60).decode(errors="replace").splitlines()
     ):
-        if line.startswith("c"):
+        if line.startswith("p"):
+            own = False
+        elif line.startswith("R"):
+            # This script's own git children would otherwise protect what they inspect.
+            own = int(line[1:]) == os.getpid()
+        elif line.startswith("c"):
             command = line[1:]
-        elif line.startswith("n/") and command not in SCANNERS:
+        elif line.startswith("n/") and command not in SCANNERS and not own:
             paths.add(line[1:].removesuffix(" (deleted)"))
     for entry in (home / ".claude/sessions").glob("*.json"):
         session = json.loads(entry.read_text())
@@ -270,7 +286,16 @@ def process_paths(home):
             continue
         if session.get("cwd"):
             paths.add(session["cwd"])
-    references = run(["ps", "-axo", "command"]).decode(errors="replace")
+    references = "\n".join(
+        command
+        for _pid, ppid, command in (
+            line.split(None, 2) + [""] * (3 - len(line.split(None, 2)))
+            for line in run(["ps", "-axo", "pid=,ppid=,command="])
+            .decode(errors="replace")
+            .splitlines()
+        )
+        if ppid != str(os.getpid())
+    )
     for directory in (
         home / "Library/LaunchAgents",
         Path("/Library/LaunchAgents"),
@@ -289,18 +314,20 @@ def process_paths(home):
 
 
 class Activity:
-    def __init__(self, home, min_age):
+    def __init__(self, home, settled_age, idle_age):
         self.home = home
-        self.min_age = min_age
+        self.settled_age = settled_age
+        self.idle_age = idle_age
         self.lock = threading.Lock()
         self.checked = 0
         self.paths = set()
         self.references = ""
+        self.threads = {}
 
     def __call__(self, path):
         # Share the expensive OS scan; read transactional T3 state on every check.
         with self.lock:
-            protected, referenced = t3_paths(self.home)
+            protected, self.threads = t3_paths(self.home)
             if time.monotonic() - self.checked > 5:
                 self.paths, self.references = process_paths(self.home)
                 self.checked = time.monotonic()
@@ -311,13 +338,47 @@ class Activity:
                 return (
                     "active thread, project, process, or service references this path"
                 )
-        created = getattr(path.stat(), "st_birthtime", path.stat().st_mtime)
-        if (
-            not any(inside(p, path) for p in referenced)
-            and time.time() - created < self.min_age
-        ):
-            return "recent unreferenced workspace or backup"
         return None
+
+    def expired(self, path):
+        """Return why a released worktree is still young, or None once it may be removed."""
+        with self.lock:
+            threads = [t for p, t in self.threads.items() if inside(p, path)]
+        if threads:
+            if time.time() - max(threads) < self.settled_age:
+                return "thread closed or active too recently"
+            return None
+        if modified_since(path, time.time() - self.idle_age):
+            return "files modified too recently"
+        return None
+
+
+def modified_since(path, cutoff):
+    gitdir = path / ".git"
+    if gitdir.is_file():
+        text = gitdir.read_text().strip()
+        if text.startswith("gitdir: "):
+            gitdir = path / text[8:]
+    for name in ("HEAD", "index", "logs/HEAD"):
+        try:
+            if (gitdir / name).stat().st_mtime > cutoff:
+                return True
+        except OSError:
+            pass
+    for directory, names, files in os.walk(path):
+        relative = Path(directory).relative_to(path)
+        names[:] = [
+            n
+            for n in names
+            if n != ".git" and n not in DEPENDENCIES and relative / n != Path(".flox/cache")
+        ]
+        for name in (*names, *files):
+            try:
+                if os.lstat(os.path.join(directory, name)).st_mtime > cutoff:
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 def delete_tree(root):
@@ -346,169 +407,46 @@ def delete_tree(root):
     shutil.rmtree(root, onexc=retry)
 
 
-def generated(relative, extra):
-    return any(part in GENERATED for part in relative.parts) or any(
-        relative == p or relative.is_relative_to(p)
-        for p in map(Path, (*extra, ".flox/cache"))
-    )
-
-
-def retained(path, head, branch):
-    if (
-        branch.startswith("refs/heads/")
-        and git(path, "rev-parse", "--verify", branch).decode().strip() == head
-    ):
-        return True
-    return bool(
-        git(
-            path,
-            "for-each-ref",
-            "--format=%(refname)",
-            "--contains=" + head,
-            "refs/heads",
-            "refs/remotes",
-        ).strip()
-    )
-
-
-def inspect(candidate, extra):
+def process(candidate, activity, apply):
     path = candidate.path
-    if not safe(path, candidate.scope) or not (path / ".git").is_file():
-        raise Keep("not a canonical linked Git worktree")
-    if candidate.primary is None:
-        raise Keep("not registered with a verified primary repository")
+    row = {"path": str(path), "outcome": "kept"}
     try:
-        primary, locked = metadata(path)
-    except (OSError, RuntimeError) as error:
-        raise Keep("broken or ambiguous Git metadata: " + str(error)) from error
-    if primary != candidate.primary or primary == path or primary.is_relative_to(path):
-        raise Keep("no verified independent primary repository")
-    if locked or candidate.locked:
-        raise Keep("Git worktree is locked")
-    status = git(
-        path,
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--ignored=matching",
-        "--untracked-files=normal",
-    )
-    entries = [entry for entry in status.split(b"\0") if entry]
-    dirty = any(not entry.startswith(b"!! ") for entry in entries)
-    unknown = False
-    caches = set()
-    for entry in entries:
-        if not entry.startswith(b"!! "):
-            continue
-        if not entry.endswith(b"/"):
-            unknown = True
-            continue
-        relative = Path(os.fsdecode(entry[3:]).rstrip("/"))
-        target = path / relative
-        if (
-            not generated(relative, extra)
-            or not target.is_dir()
-            or not safe(target, path)
-        ):
-            unknown = True
-        elif "__pycache__" not in relative.parts:
-            caches.add(relative)
-    for name in ROOT_CACHES | set(extra):
-        relative = Path(name)
-        target = path / relative
-        if not target.is_dir() or not safe(target, path):
-            continue
-        check = subprocess.run(
-            ["git", "-C", str(path), "check-ignore", "-q", "--", name],
-            capture_output=True,
-            check=False,
-        )
-        if check.returncode not in (0, 1) or check.stderr:
-            raise RuntimeError("cannot verify ignored cache")
-        if check.returncode == 0:
-            caches.add(relative)
-    verified = set()
-    for relative in sorted(caches, key=lambda p: (len(p.parts), str(p))):
-        if any(parent in verified for parent in relative.parents):
-            continue
-        if any(
-            (parent / ".git").exists()
-            for parent in (path / relative, *(path / relative).parents)
-            if parent != path and parent.is_relative_to(path)
-        ):
-            raise Keep("generated directory contains a nested repository boundary")
-        verified.add(relative)
-    verified = sorted(verified)
-    if verified and git(
-        path, "--literal-pathspecs", "ls-files", "-z", "--", *map(str, verified)
-    ):
-        raise Keep("generated directory contains tracked files")
-    head, branch = (
-        git(path, "rev-parse", "HEAD", "--symbolic-full-name", "HEAD")
-        .decode()
-        .splitlines()
-    )
-    reason = (
-        "uncommitted or untracked files"
-        if dirty
-        else (
-            "ignored files may contain local data"
-            if unknown
-            else (
-                "HEAD has no retaining branch"
-                if not retained(path, head, branch)
-                else None
-            )
-        )
-    )
-    return reason, verified, head, branch
-
-
-def process(candidate, protected, apply, extra):
-    row = {"path": str(candidate.path), "outcome": "kept", "trimmed": []}
-    if STOP.is_set():
-        row["reason"] = "interrupted before inspection"
-        return row
-    try:
-        reason = protected(candidate.path)
+        if STOP.is_set():
+            raise Keep("interrupted before inspection")
+        if not safe(path, candidate.scope):
+            raise Keep("not inside a worktree root")
+        if (path / ".git").is_dir():
+            raise Keep("standalone repository")
+        try:
+            primary, locked = metadata(path)
+        except (OSError, RuntimeError):
+            primary, locked = None, False
+        if locked or candidate.locked:
+            raise Keep("Git worktree is locked")
+        if primary and primary != candidate.primary:
+            raise Keep("no verified independent primary repository")
+        reason = activity(path) or activity.expired(path)
         if reason:
-            row["reason"] = reason
-            return row
-        reason, caches, head, branch = inspect(candidate, extra)
-        row.update(
-            reason=reason or "inactive, clean, and commits retained by Git refs",
-            head=head,
-            branch=branch,
-        )
-        action = "trim" if reason and caches else "remove" if not reason else None
-        if not action:
-            return row
+            raise Keep(reason)
+        if primary:
+            head, branch = (
+                git(path, "rev-parse", "HEAD", "--abbrev-ref", "HEAD").decode().split()
+            )
+            status = git(path, "status", "--porcelain=v1", "-z")
+            row.update(head=head, branch=branch, discardedChanges=bool(status))
+        row["reason"] = "released and expired"
         if not apply:
-            row.update(outcome="would-" + action, trimmed=list(map(str, caches)))
+            row["outcome"] = "would-remove"
             return row
         if STOP.is_set():
-            row["reason"] = "interrupted before mutation"
-            return row
-        fresh = protected(candidate.path)
-        if fresh:
-            row["reason"] = fresh
-            return row
-        # Recheck source and cache ownership after activity checks, before deletion.
-        reason2, caches2, head2, branch2 = inspect(candidate, extra)
-        if (reason, caches, head, branch) != (reason2, caches2, head2, branch2):
-            raise RuntimeError("worktree changed during inspection")
-        for relative in caches:
-            delete_tree(candidate.path / relative)
-            row["trimmed"].append(str(relative))
-        if action == "remove":
-            git(candidate.primary, "worktree", "remove", "--", str(candidate.path))
-            if candidate.path.exists():
-                raise RuntimeError("worktree directory remains")
-            if not retained(candidate.primary, head, branch):
-                raise RuntimeError("retaining Git ref disappeared during cleanup")
-            row["outcome"] = "removed"
-        else:
-            row["outcome"] = "trimmed"
+            raise Keep("interrupted before mutation")
+        reason = activity(path) or activity.expired(path)
+        if reason:
+            raise Keep(reason)
+        delete_tree(path)
+        if primary:
+            git(primary, "worktree", "prune")
+        row["outcome"] = "removed"
     except Keep as error:
         row["reason"] = str(error)
     except (
@@ -572,38 +510,33 @@ def main():
         default=[],
         help="restrict worktrees to this primary repo (repeatable)",
     )
-    parser.add_argument(
-        "--generated",
-        action="append",
-        default=[],
-        help="additional disposable ignored directory; requires exactly one --repo",
-    )
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument(
+        "--settled-days",
+        type=float,
+        default=3,
+        help="remove a worktree this long after all its T3 threads close",
+    )
+    parser.add_argument(
+        "--idle-days",
+        type=float,
+        default=7,
+        help="remove a worktree without T3 threads after this long unmodified",
+    )
     parser.add_argument(
         "--min-age-hours",
         type=float,
         default=1,
-        help="retain recent unreferenced workspaces and backups",
+        help="retain recent recovery backups",
     )
     args = parser.parse_args()
-    if not 1 <= args.workers <= 16 or args.min_age_hours < 0:
-        parser.error("workers must be 1–16 and minimum age nonnegative")
-    if args.generated and len(args.repo) != 1:
-        parser.error("--generated requires exactly one --repo")
-    for name in args.generated:
-        path = Path(name)
-        if (
-            path.is_absolute()
-            or not path.parts
-            or ".." in path.parts
-            or ".git" in path.parts
-        ):
-            parser.error(
-                "generated paths must be relative directories without .. or .git"
-            )
+    if not 1 <= args.workers <= 16 or min(
+        args.min_age_hours, args.settled_days, args.idle_days
+    ) < 0:
+        parser.error("workers must be 1–16 and ages nonnegative")
     home = Path.home().resolve()
     repos = [p.expanduser().resolve(strict=True) for p in args.repo]
-    activity = Activity(home, args.min_age_hours * 3600)
+    activity = Activity(home, args.settled_days * 86400, args.idle_days * 86400)
     # Fail before scheduling mutations if any required activity source is unavailable.
     t3_paths(home)
     activity.paths, activity.references = process_paths(home)
@@ -638,7 +571,7 @@ def main():
     )
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         jobs = [
-            pool.submit(process, candidate, activity, args.apply, tuple(args.generated))
+            pool.submit(process, candidate, activity, args.apply)
             for candidate in candidates
         ]
         jobs += [
