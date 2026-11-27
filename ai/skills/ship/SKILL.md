@@ -56,15 +56,22 @@ If a PR already exists, apply `update-pr` to refresh its title and body against 
 Otherwise write the title and body with `update-pr`, which owns the title rules, structure, and voice. Other sessions ship concurrently, so draft in a private directory (`mktemp -d "${TMPDIR:-/tmp}/ship.XXXXXX"`). Write `title.txt` and `body.md` there with the file-writing tool, following the shell-safety rules in `update-pr`, then:
 
 ```sh
-gh pr create --title "$(cat <draft>/title.txt)" --body-file <draft>/body.md
+gh pr create --draft --title "$(cat <draft>/title.txt)" --body-file <draft>/body.md
 rm -rf <draft>
 ```
+
+Every PR starts as a draft, so CI that skips its heavy checks on drafts doesn't spend them on unfinished work.
+
+## Mark ready
+
+Mark the PR ready (`gh pr ready`) only when it is ready to merge: the work is complete, reviewed, its fixes pushed, and every check the repository's CI skips on drafts (its contributing guide names them) has passed when you ran it yourself. Run those heavy checks on the desktop with `desktop-run` when `ssh desktop true` succeeds, otherwise locally. Marking ready starts the full CI run, so wait for it before merging.
 
 ## Merge (only when asked)
 
 GitHub's `mergeStateStatus` (`gh pr view <n> --json mergeStateStatus`) decides, not a count of green checks:
 
 - `CLEAN`, `UNSTABLE` or `HAS_HOOKS`: merge now with the method the repository uses. Never use `--admin` or another bypass.
+- `DRAFT`: mark it ready as above first.
 - `BEHIND`: update the branch from its base. `DIRTY`: resolve the conflict.
 - `BLOCKED`: find the blocker before acting. Read the base's required contexts from `gh api repos/<repo>/rules/branches/<base>` and branch protection, and compare them with the head commit's check runs. A required check whose job `needs:` other jobs has no run until they finish, so `gh pr checks --required` and watchers that count reported checks both miss it. Treat it as pending.
 

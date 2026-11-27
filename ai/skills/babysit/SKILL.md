@@ -11,7 +11,7 @@ Keep an open PR moving. GitHub events supply the work: handle what is there now,
 
 - Never merge. Report the PR as ready.
 - Never post a PR comment, reply, or review, and never resolve a thread. Draft necessary replies for the user.
-- For a draft PR, handle only failed CI and merge conflicts.
+- For a draft PR, handle only failed CI and merge conflicts. A check that fails only because the PR is a draft, as its message says, is not a failure to fix.
 - Make at most one corrective push per wake. Batch CI fixes, review fixes, and conflict resolution before it.
 - Re-run an infrastructure failure at most once for a given workflow run and HEAD.
 - Stop changing code when progress requires product judgement, credentials, or missing context. Do not revisit the item until its GitHub event changes.

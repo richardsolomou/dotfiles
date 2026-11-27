@@ -72,7 +72,7 @@ If a login, approval prompt, or missing credential blocks one path, first follow
 
 Apply `unslop` to the change. Run `review-pr` in self mode with `second-opinion`, adding `deep` for security, data loss, money, or concurrency. Fix every verified finding, then review the fixes once more. After that, record anything still disputed in the report instead of starting another round.
 
-If you are on the default branch, create a `<type>/<slug>` branch first. Open a real PR, not a draft, with `ship`. Say in the PR how you proved the change, and attach screenshots when you have a way to upload them.
+If you are on the default branch, create a `<type>/<slug>` branch first. Open the PR with `ship`, and mark it ready as `ship` describes once the gate below holds apart from checks that run only on ready PRs. Say in the PR how you proved the change, and attach screenshots when you have a way to upload them.
 
 ## 6. Stay until ready
 
